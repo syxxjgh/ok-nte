@@ -27,10 +27,15 @@ from src.tasks.auction.options import (
     CONF_BID_PRICES,
     CONF_FIXED_PRICE,
     CONF_HEART_INCREMENT,
+    CONF_R3_ABANDON_ESTIMATE,
     CONF_RAISE_ROUND,
     CONF_RAISE_VALUE,
     CONF_RED_POOL_PRICE,
+    CONF_SNIPE_CLEAR_MULTIPLIER,
     CONF_SNIPE_INCREMENT,
+    CONF_SNIPE_LARGE_PRICE,
+    CONF_SNIPE_LARGE_RED_WEIGHT,
+    CONF_SNIPE_MAX_PRICE,
     CONF_SNIPE_PRICE,
     CONF_SNIPE_UNKNOWN_RED,
     CONF_SPECIAL_ROUND,
@@ -39,7 +44,12 @@ from src.tasks.auction.options import (
     CONF_TIER_BOUNDS,
     CONF_TIER_RATIOS,
     CONF_TIERED_RATIO,
+    DEFAULT_R3_ABANDON_ESTIMATE,
+    DEFAULT_SNIPE_CLEAR_MULTIPLIER,
     DEFAULT_SNIPE_INCREMENT,
+    DEFAULT_SNIPE_LARGE_PRICE,
+    DEFAULT_SNIPE_LARGE_RED_WEIGHT,
+    DEFAULT_SNIPE_MAX_PRICE,
     DEFAULT_SNIPE_PRICE,
     DEFAULT_TIER_PERCENTS,
     MAX_BID_ROUNDS,
@@ -421,10 +431,22 @@ def _validate_list(task: AuctionBidPriceOps) -> None:
 
 def _validate_estimate(task: AuctionBidPriceOps) -> None:
     validate_tiered_ratio(task)
+    auction_price.validate_r3_abandon_estimate(
+        task.config.get(CONF_R3_ABANDON_ESTIMATE, DEFAULT_R3_ABANDON_ESTIMATE)
+    )
     if task.config.get(CONF_SNIPE_UNKNOWN_RED, False):
         auction_price.validate_snipe_price(task.config.get(CONF_SNIPE_PRICE))
         auction_price.validate_snipe_increment(
             task.config.get(CONF_SNIPE_INCREMENT, DEFAULT_SNIPE_INCREMENT)
+        )
+        auction_price.validate_snipe_max_price(
+            task.config.get(CONF_SNIPE_MAX_PRICE, DEFAULT_SNIPE_MAX_PRICE)
+        )
+        auction_price.validate_snipe_large_red_weight(
+            task.config.get(CONF_SNIPE_LARGE_RED_WEIGHT, DEFAULT_SNIPE_LARGE_RED_WEIGHT)
+        )
+        auction_price.validate_snipe_large_price(
+            task.config.get(CONF_SNIPE_LARGE_PRICE, DEFAULT_SNIPE_LARGE_PRICE)
         )
     warn_if_fixed_price_invalid(task)
 
@@ -480,8 +502,8 @@ def _price_list(
     return listed_bid_price(task, bid_count)
 
 
-def snipe_bid_price(task: AuctionBidPriceOps, bid_count: int) -> int:
-    """未知红秒仓出价: 无视估价/分档/基础价/永恒之心加价, 未拿下时按配置加价递进。"""
+def snipe_bid_price(task: AuctionBidPriceOps, bid_count: int) -> int | None:
+    """未知红秒仓出价: 无视估价/分档/基础价/永恒之心加价, 超出封顶价时返回 None 回退系统估价。"""
     cfg = auction_config_read.ConfigReader(task.config, task.log_warning)
     raw_price = cfg.read_int(
         CONF_SNIPE_PRICE,
@@ -493,6 +515,18 @@ def snipe_bid_price(task: AuctionBidPriceOps, bid_count: int) -> int:
             f"「{CONF_SNIPE_PRICE}」必须为正整数({raw_price}), 本次按默认值 {DEFAULT_SNIPE_PRICE} 计算"
         )
         raw_price = DEFAULT_SNIPE_PRICE
+    large_price = cfg.read_int(
+        CONF_SNIPE_LARGE_PRICE,
+        DEFAULT_SNIPE_LARGE_PRICE,
+        warn=f"「{CONF_SNIPE_LARGE_PRICE}」不是整数, 本次大轮廓未知红秒仓价按 0 处理",
+    )
+    if large_price < 0:
+        task.log_warning(
+            f"「{CONF_SNIPE_LARGE_PRICE}」不能为负数({large_price}), 本次按 0 处理"
+        )
+        large_price = 0
+    use_large_price = bool(getattr(task, "_snipe_large_red_present", False)) and large_price > 0
+    base_snipe = large_price if use_large_price else raw_price
     increment = cfg.read_int(
         CONF_SNIPE_INCREMENT,
         DEFAULT_SNIPE_INCREMENT,
@@ -503,31 +537,75 @@ def snipe_bid_price(task: AuctionBidPriceOps, bid_count: int) -> int:
             f"「{CONF_SNIPE_INCREMENT}」必须为正整数({increment}), 本次按默认值 {DEFAULT_SNIPE_INCREMENT} 计算"
         )
         increment = DEFAULT_SNIPE_INCREMENT
+    max_price = cfg.read_int(
+        CONF_SNIPE_MAX_PRICE,
+        DEFAULT_SNIPE_MAX_PRICE,
+        warn=f"「{CONF_SNIPE_MAX_PRICE}」不是整数, 本次秒仓封顶价按 0 处理(不封顶)",
+    )
+    if max_price < 0:
+        task.log_warning(
+            f"「{CONF_SNIPE_MAX_PRICE}」不能为负数({max_price}), 本次按 0 处理(不封顶)"
+        )
+        max_price = 0
+    clear_multiplier = bool(
+        task.config.get(CONF_SNIPE_CLEAR_MULTIPLIER, DEFAULT_SNIPE_CLEAR_MULTIPLIER)
+    )
     left_highest = getattr(task, "_snipe_left_highest", None)
     price = auction_price.snipe_price_with_floor(
-        raw_price, task.last_bid_price, increment, left_highest=left_highest
+        base_snipe,
+        task.last_bid_price,
+        increment,
+        left_highest=left_highest,
+        bid_count=bid_count,
+        clear_multiplier=clear_multiplier,
+        max_price=max_price,
     )
-    if left_highest is not None and left_highest > 0 and price == left_highest + increment:
+    if price is None:
+        task.log_warning(
+            f"未知红秒仓第 {bid_count} 回合算出出价超过封顶价 {max_price}"
+            f"(基础秒仓价 {base_snipe}, 左侧最高 {left_highest}, 上轮出价 {task.last_bid_price}), "
+            "回退「按系统估价」口径出价"
+        )
+        return None
+    clear_mult = (
+        auction_price.SNIPE_CLEAR_MULTIPLIERS.get(bid_count)
+        if clear_multiplier and left_highest is not None and left_highest > 0
+        else None
+    )
+    clear_target = int(round(left_highest * clear_mult)) if clear_mult is not None else None
+    prefix = "大轮廓未知红秒仓" if use_large_price else "未知红秒仓"
+    if (
+        clear_target is not None
+        and price == clear_target
+        and (max_price <= 0 or clear_target <= max_price)
+    ):
         task.log_info(
-            f"未知红秒仓第 {bid_count} 回合: 左侧最高出价 {left_highest}, "
+            f"{prefix}第 {bid_count} 回合: 左侧最高出价 {left_highest}, "
+            f"命中清场倍率 {clear_mult}x 卡点出价 {price}"
+        )
+    elif left_highest is not None and left_highest > 0 and price == left_highest + increment:
+        task.log_info(
+            f"{prefix}第 {bid_count} 回合: 左侧最高出价 {left_highest}, "
             f"加价 {increment} 后出价 {price}"
         )
-    elif price != raw_price:
+    elif price != base_snipe:
         task.log_info(
-            f"未知红秒仓第 {bid_count} 回合(上一回合出价 {task.last_bid_price}), "
+            f"{prefix}第 {bid_count} 回合(上一回合出价 {task.last_bid_price}), "
             f"加价 {increment} 后出价 {price}"
         )
     else:
-        task.log_info(f"未知红秒仓第 {bid_count} 回合触发固定秒仓出价 {price}")
+        task.log_info(f"{prefix}第 {bid_count} 回合触发固定秒仓出价 {price}")
     return price
 
 
 def _price_estimate(
     task: AuctionBidPriceOps, boxes: AuctionBoxes | None, deadline: float | None, bid_count: int
 ) -> int:
-    """按系统估价: 触发未知红秒仓时直接出固定秒仓价, 否则读取估价并乘以倍率。"""
+    """按系统估价: 触发未知红秒仓时优先按秒仓出价(超封顶时回退系统估价), 否则读取估价并乘以倍率。"""
     if getattr(task, "_snipe_triggered", False):
-        return snipe_bid_price(task, bid_count)
+        snipe_price = snipe_bid_price(task, bid_count)
+        if snipe_price is not None:
+            return snipe_price
     return apply_heart_increment(task, estimate_bid_price(task, boxes, deadline, bid_count))
 
 

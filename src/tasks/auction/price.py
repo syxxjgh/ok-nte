@@ -204,6 +204,9 @@ def parse_left_highest_bid(texts: Iterable[str]) -> int | None:
     return max(bids) if bids else None
 
 
+SNIPE_CLEAR_MULTIPLIERS: dict[int, float] = {2: 1.62, 3: 1.32}
+
+
 def validate_snipe_price(raw_price: object) -> int:
     """校验「未知红秒仓价格」: 必须能解析成正整数, 非法时抛 ValueError。"""
     try:
@@ -226,19 +229,81 @@ def validate_snipe_increment(raw_increment: object) -> int:
     return increment
 
 
+def validate_snipe_max_price(raw_value: object) -> int:
+    """校验「未知红秒仓封顶价」: 必须能解析成非负整数, 0 表示不封顶, 非法时抛 ValueError。"""
+    if isinstance(raw_value, bool):
+        raise ValueError(f"未知红秒仓封顶价配置非法: {raw_value!r}")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        raise ValueError(f"未知红秒仓封顶价配置非法: {raw_value!r}") from None
+    if value < 0:
+        raise ValueError(f"未知红秒仓封顶价不能为负数, 当前: {raw_value!r}")
+    return value
+
+
+def validate_snipe_large_red_weight(raw_value: object) -> int:
+    """校验「大轮廓未知红权重」: 必须能解析成正整数 (>= 1), 非法时抛 ValueError。"""
+    if isinstance(raw_value, bool):
+        raise ValueError(f"大轮廓未知红权重配置非法: {raw_value!r}")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        raise ValueError(f"大轮廓未知红权重配置非法: {raw_value!r}") from None
+    if value < 1:
+        raise ValueError(f"大轮廓未知红权重必须为正整数, 当前: {raw_value!r}")
+    return value
+
+
+def validate_snipe_large_price(raw_value: object) -> int:
+    """校验「大轮廓未知红秒仓价格」: 必须能解析成非负整数, 0 表示沿用未知红秒仓价格, 非法时抛 ValueError。"""
+    if isinstance(raw_value, bool):
+        raise ValueError(f"大轮廓未知红秒仓价格配置非法: {raw_value!r}")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        raise ValueError(f"大轮廓未知红秒仓价格配置非法: {raw_value!r}") from None
+    if value < 0:
+        raise ValueError(f"大轮廓未知红秒仓价格不能为负数, 当前: {raw_value!r}")
+    return value
+
+
+def validate_r3_abandon_estimate(raw_value: object) -> int:
+    """校验「第3回合低估价弃拍线」: 必须能解析成非负整数, 0 表示关闭, 非法时抛 ValueError。"""
+    if isinstance(raw_value, bool):
+        raise ValueError(f"第3回合低估价弃拍线配置非法: {raw_value!r}")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        raise ValueError(f"第3回合低估价弃拍线配置非法: {raw_value!r}") from None
+    if value < 0:
+        raise ValueError(f"第3回合低估价弃拍线不能为负数, 当前: {raw_value!r}")
+    return value
+
+
 def snipe_price_with_floor(
     snipe_price: int,
     last_bid_price: int | None,
     increment: int = SNIPE_REPEAT_INCREMENT,
     left_highest: int | None = None,
-) -> int:
-    """秒仓出价: 结合固定秒仓价、左侧最高出价 + 加价与自身上轮出价下界计算最终出价。"""
+    *,
+    bid_count: int = 1,
+    clear_multiplier: bool = False,
+    max_price: int = 0,
+) -> int | None:
+    """秒仓出价: 结合固定秒仓价、左侧最高出价、R2/R3 清场倍率、自身上轮出价下界与封顶价计算最终出价。"""
     step = increment if increment > 0 else SNIPE_REPEAT_INCREMENT
     target = snipe_price
     if left_highest is not None and left_highest > 0:
         target = max(target, left_highest + step)
+        if clear_multiplier and bid_count in SNIPE_CLEAR_MULTIPLIERS:
+            clear_target = int(round(left_highest * SNIPE_CLEAR_MULTIPLIERS[bid_count]))
+            if max_price <= 0 or clear_target <= max_price:
+                target = max(target, clear_target)
     if last_bid_price is not None and target <= last_bid_price:
         target = last_bid_price + step
+    if max_price > 0 and target > max_price:
+        return None
     return target
 
 

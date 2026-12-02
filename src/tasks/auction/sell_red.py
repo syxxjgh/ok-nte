@@ -21,6 +21,8 @@ contracts.AuctionSellOps 窄协议声明 (本模块复用出售域的协议, 额
 frame 已在协议内声明)。
 """
 
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 from ok import Box, TaskDisabledException
@@ -120,6 +122,19 @@ SHOWCASE_SHIFT_MIN_DIFF = 2.0
 SHOWCASE_SHIFT_MATCH_THRESHOLD = 0.75
 SHOWCASE_MIN_SCROLL_PX = 3
 SHOWCASE_SCROLL_OVERLAP_FRACTION = 0.55
+# 出价界面右侧展柜网格共 8 列方格; 占 >=4 格(如 2x2)的未知红轮廓视为大轮廓红藏品
+# (例如碧波天垂等大型红藏品), 用于大红加权计分与独立秒仓策略。
+SHOWCASE_GRID_COLS = 8
+LARGE_UNKNOWN_RED_MIN_CELLS = 4
+
+
+@dataclass(frozen=True)
+class UnknownRedScanResult:
+    """展柜未知红扫描统计: 总数、大轮廓个数与加权得分。"""
+
+    total_count: int
+    large_count: int
+    weighted_score: int
 
 
 def red_item_clusters(frame, box: Box) -> list[tuple[int, int]]:
@@ -588,19 +603,30 @@ def estimate_vertical_shift(prev_crop: np.ndarray, curr_crop: np.ndarray) -> int
     return 0
 
 
+def estimate_cluster_cells(bw: int, bh: int, grid_width: int) -> tuple[int, int, int]:
+    """按展柜 8 列方格尺寸估算连通域占用的 (列数, 行数, 总格数)。"""
+    if grid_width <= 0 or bw <= 0 or bh <= 0:
+        return (1, 1, 1)
+    cell = grid_width / SHOWCASE_GRID_COLS
+    cols = max(1, int(round(bw / cell)))
+    rows = max(1, int(round(bh / cell)))
+    return (cols, rows, cols * rows)
+
+
 def merge_unknown_red_cluster(
     known: list[tuple[int, int, int, int]],
     candidate: tuple[int, int, int, int],
     cum_dy: int = 0,
 ) -> bool:
-    """按展柜顶部绝对坐标对跨屏候选去重; 新发现追加进 known 并返回 True。"""
+    """按展柜顶部绝对坐标对跨屏候选去重; 命中既有条目时保留较大外接框并返回 False, 新发现追加进 known 并返回 True。"""
     cx, cy, bw, bh = candidate
     cy_abs = cy + cum_dy
-    for kx, ky_abs, kw, kh in known:
+    for idx, (kx, ky_abs, kw, kh) in enumerate(known):
         if (
             abs(cx - kx) <= max(bw, kw) * SHOWCASE_SCROLL_OVERLAP_FRACTION
             and abs(cy_abs - ky_abs) <= max(bh, kh) * SHOWCASE_SCROLL_OVERLAP_FRACTION
         ):
+            known[idx] = (kx, ky_abs, max(kw, bw), max(kh, bh))
             return False
     known.append((cx, cy_abs, bw, bh))
     return True
@@ -614,8 +640,10 @@ def _scroll_showcase(task: AuctionSellOps, passes: int) -> None:
         task._bounded_sleep(None, SHOWCASE_SCROLL_SETTLE)
 
 
-def scan_showcase_unknown_reds(task: AuctionSellOps, boxes: AuctionBoxes) -> int:
-    """等待道具动画结束后从顶到底滚动扫描右侧整个展柜, 去重统计未知红数量并复原 Y 轴滚动条。"""
+def scan_showcase_unknown_reds_detail(
+    task: AuctionSellOps, boxes: AuctionBoxes, large_weight: int = 2
+) -> UnknownRedScanResult:
+    """等待道具动画结束后从顶到底滚动扫描右侧整个展柜, 返回未知红总数、大轮廓数与加权分并复原 Y 轴滚动条。"""
     known: list[tuple[int, int, int, int]] = []
     cum_dy = 0
     grid = boxes.showcase_grid
@@ -696,5 +724,25 @@ def scan_showcase_unknown_reds(task: AuctionSellOps, boxes: AuctionBoxes) -> int
         if not aborted and scrolls_down > 0:
             _scroll_showcase(task, -max(scrolls_down, SHOWCASE_SCROLL_TOP_PASSES))
 
-    task.log_info(f"展柜扫描完成: 共识别到 {len(known)} 个未知红藏品")
-    return len(known)
+    total_count = len(known)
+    large_count = sum(
+        1
+        for _, _, bw, bh in known
+        if estimate_cluster_cells(bw, bh, grid.width)[2] >= LARGE_UNKNOWN_RED_MIN_CELLS
+    )
+    weight = max(1, int(large_weight))
+    weighted_score = (total_count - large_count) + large_count * weight
+    task.log_info(
+        f"展柜扫描完成: 共识别到 {total_count} 个未知红藏品"
+        f"(大轮廓 {large_count} 个, 加权分 {weighted_score})"
+    )
+    return UnknownRedScanResult(
+        total_count=total_count,
+        large_count=large_count,
+        weighted_score=weighted_score,
+    )
+
+
+def scan_showcase_unknown_reds(task: AuctionSellOps, boxes: AuctionBoxes) -> int:
+    """等待道具动画结束后从顶到底滚动扫描右侧整个展柜, 去重统计未知红数量并复原 Y 轴滚动条。"""
+    return scan_showcase_unknown_reds_detail(task, boxes).total_count

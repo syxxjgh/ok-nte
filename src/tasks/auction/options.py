@@ -102,11 +102,24 @@ DEFAULT_TIER_PERCENTS = ("109", "103", "90", "80", "70", "50")
 CONF_SNIPE_UNKNOWN_RED = "启用未知红秒仓"
 CONF_SNIPE_PRICE = "未知红秒仓价格"
 CONF_SNIPE_INCREMENT = "未知红秒仓加价金额"
+CONF_SNIPE_MAX_PRICE = "未知红秒仓封顶价"
+CONF_SNIPE_LARGE_RED_WEIGHT = "大轮廓未知红权重"
+CONF_SNIPE_LARGE_PRICE = "大轮廓未知红秒仓价格"
+CONF_SNIPE_CLEAR_MULTIPLIER = "启用R2/R3清场倍率卡点"
 DEFAULT_SNIPE_PRICE = 1500000
 DEFAULT_SNIPE_INCREMENT = 10000
+DEFAULT_SNIPE_MAX_PRICE = 0
+DEFAULT_SNIPE_LARGE_RED_WEIGHT = 2
+DEFAULT_SNIPE_LARGE_PRICE = 0
+DEFAULT_SNIPE_CLEAR_MULTIPLIER = False
 SNIPE_MAX_BID_ROUND = 3
 SNIPE_UNKNOWN_RED_MIN = 3
 SNIPE_REPEAT_INCREMENT = DEFAULT_SNIPE_INCREMENT
+
+# 第3回合低估价弃拍线: 「按系统估价」模式下, 第 3 回合无未知红秒仓与永恒之心信号,
+# 且稳定估价低于该值时放弃本场拍卖; 0 = 关闭.
+CONF_R3_ABANDON_ESTIMATE = "第3回合低估价弃拍线"
+DEFAULT_R3_ABANDON_ESTIMATE = 300000
 
 # 每轮指定价格: 一轮拍卖最多 6 回合出价, 每次出价各自一个价格.
 MAX_BID_ROUNDS = 6
@@ -196,6 +209,11 @@ def default_config() -> dict:
         CONF_SNIPE_UNKNOWN_RED: False,
         CONF_SNIPE_PRICE: DEFAULT_SNIPE_PRICE,
         CONF_SNIPE_INCREMENT: DEFAULT_SNIPE_INCREMENT,
+        CONF_SNIPE_MAX_PRICE: DEFAULT_SNIPE_MAX_PRICE,
+        CONF_SNIPE_LARGE_RED_WEIGHT: DEFAULT_SNIPE_LARGE_RED_WEIGHT,
+        CONF_SNIPE_LARGE_PRICE: DEFAULT_SNIPE_LARGE_PRICE,
+        CONF_SNIPE_CLEAR_MULTIPLIER: DEFAULT_SNIPE_CLEAR_MULTIPLIER,
+        CONF_R3_ABANDON_ESTIMATE: DEFAULT_R3_ABANDON_ESTIMATE,
         # 估价分档百分比: 默认档位与默认取值都来自参考攻略, 开关默认关闭时 12 个子键全部隐藏.
         CONF_TIERED_RATIO: False,
         # 取值排在上限前面: 上限有现成默认值基本不用改, 取值才是每种玩法必改的
@@ -251,7 +269,12 @@ def config_type() -> dict:
                 # 「基础价」是该模式估价读不出时的回退出价, 用户必须能在面板上改,
                 # 使用指南本就要求按场次填起步价 (auction-notes 4); 排在分档开关
                 # 上方: 每场次该改的是起步价, 分档默认即参考攻略取值基本不用动。
-                BID_MODE_ESTIMATE: [CONF_FIXED_PRICE, CONF_SNIPE_UNKNOWN_RED, CONF_TIERED_RATIO],
+                BID_MODE_ESTIMATE: [
+                    CONF_FIXED_PRICE,
+                    CONF_SNIPE_UNKNOWN_RED,
+                    CONF_R3_ABANDON_ESTIMATE,
+                    CONF_TIERED_RATIO,
+                ],
                 # 「基础价」同时挂在 CUSTOM / ESTIMATE / SMART 三个分支下: 出价模式
                 # 是单选下拉框, 各父条件不会同时激活, 不违反上面的重排约束。
                 BID_MODE_SMART: [CONF_FIXED_PRICE],
@@ -260,10 +283,17 @@ def config_type() -> dict:
                 BID_MODE_EV: [CONF_RED_POOL_PRICE, CONF_FIXED_PRICE],
             },
         },
-        # 未知红秒仓: 仅在开启时展开固定秒仓价格和加价金额输入框.
+        # 未知红秒仓: 仅在开启时展开固定秒仓价格、加价金额、封顶价、大轮廓权重/专属价及清场倍率.
         CONF_SNIPE_UNKNOWN_RED: {
             "sub_configs": {
-                True: [CONF_SNIPE_PRICE, CONF_SNIPE_INCREMENT],
+                True: [
+                    CONF_SNIPE_PRICE,
+                    CONF_SNIPE_INCREMENT,
+                    CONF_SNIPE_MAX_PRICE,
+                    CONF_SNIPE_LARGE_RED_WEIGHT,
+                    CONF_SNIPE_LARGE_PRICE,
+                    CONF_SNIPE_CLEAR_MULTIPLIER,
+                ],
             }
         },
         # 分档百分比只在开关打开时展开 12 个子键; 开关本身只在「按系统估价」下显示.
@@ -393,6 +423,16 @@ def config_description() -> dict:
         CONF_SNIPE_PRICE: "触发未知红秒仓时首次输出的固定价格, 需为正整数",
         CONF_SNIPE_INCREMENT: "秒仓出价未直接拿下、下一回合继续出价时, 在上一回合自身"
         "出价基础上追加的加价金额, 需为正整数",
+        CONF_SNIPE_MAX_PRICE: "秒仓出价上限(封顶价), 算出的秒仓价超过该值时不再按秒仓出价, "
+        "改为回退「按系统估价」口径; 0=不封顶, 需为非负整数",
+        CONF_SNIPE_LARGE_RED_WEIGHT: "单个大轮廓未知红藏品(占位 >= 4 格, 如 2x2)折算的权重点数, "
+        "展柜加权总数达到 3 即触发未知红秒仓; 需为正整数, 默认 2",
+        CONF_SNIPE_LARGE_PRICE: "展柜检测到至少 1 个大轮廓未知红时, 触发秒仓使用的专属基础价"
+        "(单件大红且该值 > 0 也可直接触发秒仓); 0=沿用「未知红秒仓价格」, 需为非负整数",
+        CONF_SNIPE_CLEAR_MULTIPLIER: "开启后在秒仓第 2 / 第 3 回合且读到左侧最高出价时, "
+        "尝试按 1.62 倍 / 1.32 倍卡点加价清场; 若倍率目标超过封顶价则忽略倍率、仍按常规加价算, 默认关闭",
+        CONF_R3_ABANDON_ESTIMATE: "「按系统估价」模式下第 3 回合生效: 未触发未知红秒仓且"
+        "未检出永恒之心时, 若当前稳定估价低于该值则放弃本场拍卖; 0=关闭, 默认 300000, 需为非负整数",
         CONF_TIERED_RATIO: "开了就按估价所在的价格段套「分档N百分比」, 分档参考按键精灵"
         "攻略移植: 出价=估价×值/100, 填 109 就是 1.09 倍; 哪一档都没套上就按估价原价出",
         # 生成 12 条: 上限档说明区分末档的 0=无上限, 倍率档统一说明.

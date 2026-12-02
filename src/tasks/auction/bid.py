@@ -76,6 +76,10 @@ def attempt_bid(task: AuctionBidOps, boxes: AuctionBoxes, deadline: float) -> bo
     # 未知红秒仓扫描必须在道具使用完之后、打开数字键盘之前执行(键盘会遮挡界面
     # 且仪器刚照出的未知红需要立刻计入本回合判定); 同一口的重试按出价序号去重。
     task._check_unknown_red_snipe(boxes)
+    if task._should_abandon_r3_low_estimate(boxes, deadline):
+        if not task._abandon_current_auction(boxes, deadline):
+            raise WaitFailedException("放弃出价失败")
+        return False
 
     # 数字键盘已经弹出时 BOX_BID 被弹窗盖住, 在 boxes.bid 上等 RE_BID 只会
     # 超时 (见 auction-notes 2.7); 面板已就绪时直接跳过出价按钮。

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from ok import Box
+from ok import Box, TaskDisabledException, WaitFailedException
 
 from src.tasks.AutoBidAuctionTask import AutoBidAuctionTask
 from src.tasks.auction import bid as auction_bid
@@ -478,6 +478,7 @@ class TestUnknownRedSnipePricing(unittest.TestCase):
         task._asset_routed_mode = None
         task.current_bid_count = 0
         task._snipe_triggered = False
+        task._snipe_large_red_present = False
         task._snipe_checked_bid = 0
         task._snipe_left_highest = None
         task._aux_error_count = 0
@@ -490,17 +491,27 @@ class TestUnknownRedSnipePricing(unittest.TestCase):
         boxes = auction_layout.build_boxes(lambda x, y, to_x=1.0, to_y=1.0: Box(0, 0, 10, 10))
 
         # 第 1 回合数量不足 3 时保持不触发
-        with patch.object(sell_red, "scan_showcase_unknown_reds", return_value=2) as mock_scan:
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=2, large_count=0, weighted_score=2),
+        ) as mock_scan:
             task._check_unknown_red_snipe(boxes)
             self.assertFalse(task._snipe_triggered)
+            self.assertFalse(task._snipe_large_red_present)
             self.assertIsNone(task._snipe_left_highest)
             self.assertEqual(mock_scan.call_count, 1)
 
         # 第 2 回合命中 3 个未知红后触发秒仓并读取左侧最高出价, 同口重试不重复扫描
         task.current_bid_count = 1
-        with patch.object(sell_red, "scan_showcase_unknown_reds", return_value=3) as mock_scan:
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=3, large_count=0, weighted_score=3),
+        ) as mock_scan:
             task._check_unknown_red_snipe(boxes)
             self.assertTrue(task._snipe_triggered)
+            self.assertFalse(task._snipe_large_red_present)
             self.assertEqual(task._snipe_left_highest, 888890)
             task._check_unknown_red_snipe(boxes)
             self.assertTrue(task._snipe_triggered)
@@ -508,7 +519,11 @@ class TestUnknownRedSnipePricing(unittest.TestCase):
 
         # 第 3 回合延续秒仓锁存状态, 更新左侧最高出价而不重扫展柜
         task.current_bid_count = 2
-        with patch.object(sell_red, "scan_showcase_unknown_reds", return_value=0) as mock_scan:
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=0, large_count=0, weighted_score=0),
+        ) as mock_scan:
             task._check_unknown_red_snipe(boxes)
             self.assertTrue(task._snipe_triggered)
             self.assertEqual(task._snipe_left_highest, 1440000)
@@ -516,9 +531,14 @@ class TestUnknownRedSnipePricing(unittest.TestCase):
 
         # 第 4 回合(>3)不扫描且退出秒仓状态
         task.current_bid_count = 3
-        with patch.object(sell_red, "scan_showcase_unknown_reds", return_value=5) as mock_scan:
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=5, large_count=1, weighted_score=6),
+        ) as mock_scan:
             task._check_unknown_red_snipe(boxes)
             self.assertFalse(task._snipe_triggered)
+            self.assertFalse(task._snipe_large_red_present)
             self.assertIsNone(task._snipe_left_highest)
             mock_scan.assert_not_called()
 
@@ -532,6 +552,7 @@ class TestUnknownRedSnipePricing(unittest.TestCase):
             _should_abandon_without_heart=lambda: False,
             _use_instrument_once=lambda b, d: events.append("instrument"),
             _check_unknown_red_snipe=lambda b: events.append("snipe"),
+            _should_abandon_r3_low_estimate=lambda b, d: False,
             _bid_panel_open=lambda b: False,
             _wait_operate_click=lambda *a, **kw: True,
             wait_ocr=lambda *a, **kw: [Box(0, 0, 10, 10)],
@@ -623,6 +644,367 @@ class TestUnknownRedSnipePricing(unittest.TestCase):
         with self.assertRaises(ValueError):
             auction_match.handle_match_click(actions, boxes, stage_deadline=999999.0)
         self.assertEqual(events, ["check_venue"])
+
+
+class TestLargeRedAndRiskControl(unittest.TestCase):
+    def test_estimate_cluster_cells_distinguishes_1x1_and_2x2(self):
+        # 8 列网格宽 480px -> 单格 60px
+        self.assertEqual(sell_red.estimate_cluster_cells(55, 55, 480), (1, 1, 1))
+        self.assertEqual(sell_red.estimate_cluster_cells(55, 115, 480), (1, 2, 2))
+        self.assertEqual(sell_red.estimate_cluster_cells(115, 115, 480), (2, 2, 4))
+        self.assertEqual(sell_red.estimate_cluster_cells(0, 55, 480), (1, 1, 1))
+        self.assertEqual(sell_red.estimate_cluster_cells(55, 55, 0), (1, 1, 1))
+
+    def test_merge_unknown_red_cluster_preserves_full_bbox_after_clip(self):
+        known: list[tuple[int, int, int, int]] = []
+        # 第 1 屏底部裁切到一半高度 (2x1)
+        self.assertTrue(sell_red.merge_unknown_red_cluster(known, (150, 285, 115, 70), cum_dy=0))
+        # 下滚 160px 后完整露出 (2x2), 去重命中但保留更大外接框
+        self.assertFalse(sell_red.merge_unknown_red_cluster(known, (150, 147, 115, 115), cum_dy=160))
+        self.assertEqual(len(known), 1)
+        self.assertEqual((known[0][2], known[0][3]), (115, 115))
+
+    def test_scan_showcase_unknown_reds_detail_clipped_2x2_and_weighted_score(self):
+        # 展柜宽 480px (8 列 -> 单格 60px), 高 320px; 虚拟画布高 600px
+        canvas = make_frame(480, 600)
+        # 1 个 1x1 未知红在顶屏
+        paint(canvas, 20, 30, 55, 55, BGR_RED)
+        # 1 个 2x2 大轮廓未知红横跨第 1 屏底边 (y=250..365, 第 1 屏仅露出 70px 高, 第 2 屏完整 115x115)
+        paint(canvas, 120, 250, 115, 115, BGR_RED)
+        # 纹理参照块便于垂直位移匹配
+        paint(canvas, 280, 100, 90, 80, (180, 120, 40))
+        paint(canvas, 300, 280, 90, 90, (50, 160, 80))
+
+        def make_screen(offset_y: int, thumb_top: int) -> np.ndarray:
+            full = make_frame(560, 400)
+            full[20:340, 20:500] = canvas[offset_y : offset_y + 320, :]
+            full[20:29, 510:522] = (200, 200, 200)
+            full[331:340, 510:522] = (200, 200, 200)
+            full[20 + thumb_top : 20 + thumb_top + 140, 510:522] = (185, 185, 185)
+            return full
+
+        frames = [make_screen(0, 9), make_screen(160, 171)]
+
+        class FakeTask:
+            def __init__(self):
+                self.idx = -1
+                self.frame = None
+
+            def next_frame(self):
+                self.idx = min(self.idx + 1, len(frames) - 1)
+                self.frame = frames[self.idx]
+                return self.frame
+
+            def box_of_screen(self, x, y, to_x=1.0, to_y=1.0):
+                return Box(round(x * 560), round(y * 400), round((to_x - x) * 560), round((to_y - y) * 400))
+
+            def scroll(self, x, y, count):
+                pass
+
+            def _bounded_sleep(self, deadline, delay):
+                pass
+
+            def log_info(self, msg):
+                pass
+
+            def log_debug(self, msg):
+                pass
+
+        boxes = auction_layout.build_boxes(lambda x, y, to_x=1.0, to_y=1.0: Box(0, 0, 10, 10))
+        boxes = replace(
+            boxes,
+            showcase_grid=Box(20, 20, 480, 320),
+            showcase_scrollbar=Box(510, 20, 12, 320),
+        )
+        res = sell_red.scan_showcase_unknown_reds_detail(FakeTask(), boxes, large_weight=2)
+        self.assertEqual(res, sell_red.UnknownRedScanResult(total_count=2, large_count=1, weighted_score=3))
+        res_w3 = sell_red.scan_showcase_unknown_reds_detail(FakeTask(), boxes, large_weight=3)
+        self.assertEqual(res_w3, sell_red.UnknownRedScanResult(total_count=2, large_count=1, weighted_score=4))
+
+    def test_snipe_price_with_floor_max_price_and_clear_multipliers(self):
+        # 封顶价命中时返回 None
+        self.assertIsNone(
+            auction_price.snipe_price_with_floor(2000000, None, 10000, max_price=1800000)
+        )
+        self.assertIsNone(
+            auction_price.snipe_price_with_floor(
+                1500000, 1500000, 50000, left_highest=1800000, max_price=1820000
+            )
+        )
+        self.assertEqual(
+            auction_price.snipe_price_with_floor(
+                1500000, 1500000, 50000, left_highest=1800000, max_price=1850000
+            ),
+            1850000,
+        )
+
+        # R2 清场倍率 1.62x 与 R3 清场倍率 1.32x
+        self.assertEqual(
+            auction_price.snipe_price_with_floor(
+                1500000, 1000000, 10000, left_highest=1000000, bid_count=2, clear_multiplier=True
+            ),
+            1620000,
+        )
+        self.assertEqual(
+            auction_price.snipe_price_with_floor(
+                1500000, 1500000, 10000, left_highest=1500000, bid_count=3, clear_multiplier=True
+            ),
+            1980000,
+        )
+        # R1 / R4 不应用清场倍率
+        self.assertEqual(
+            auction_price.snipe_price_with_floor(
+                1500000, None, 10000, left_highest=1000000, bid_count=1, clear_multiplier=True
+            ),
+            1500000,
+        )
+        # clear_target > max_price 但 left_highest + step <= max_price 时不放弃秒仓, 忽略倍率退回常规加价
+        self.assertEqual(
+            auction_price.snipe_price_with_floor(
+                1500000,
+                1500000,
+                50000,
+                left_highest=1600000,
+                bid_count=2,
+                clear_multiplier=True,
+                max_price=2000000,
+            ),
+            1650000,
+        )
+
+    def test_price_estimate_falls_back_on_max_price_and_uses_large_red_price(self):
+        boxes = auction_layout.build_boxes(lambda x, y, to_x=1.0, to_y=1.0: Box(0, 0, 10, 10))
+        warnings: list[str] = []
+        task = SimpleNamespace(
+            config={
+                auction_options.CONF_BID_MODE: auction_options.BID_MODE_ESTIMATE,
+                auction_options.CONF_FIXED_PRICE: 500000,
+                auction_options.CONF_TIERED_RATIO: False,
+                auction_options.CONF_HEART_INCREMENT: 100000,
+                auction_options.CONF_SNIPE_UNKNOWN_RED: True,
+                auction_options.CONF_SNIPE_PRICE: 1500000,
+                auction_options.CONF_SNIPE_INCREMENT: 50000,
+                auction_options.CONF_SNIPE_MAX_PRICE: 2500000,
+                auction_options.CONF_SNIPE_LARGE_PRICE: 2200000,
+                auction_options.CONF_SNIPE_CLEAR_MULTIPLIER: False,
+            },
+            _snipe_triggered=True,
+            _snipe_large_red_present=True,
+            _snipe_left_highest=None,
+            _heart_present=True,
+            _asset_routed_mode=None,
+            last_bid_price=None,
+            current_bid_count=0,
+            _bid_mode=lambda: auction_options.BID_MODE_ESTIMATE,
+            _remaining_timeout=lambda deadline, limit, message="": limit,
+            _reading_ops=lambda: SimpleNamespace(stable_once=lambda *a, **kw: 900000),
+            log_info=lambda msg: None,
+            log_warning=lambda msg: warnings.append(msg),
+        )
+        # 存在大轮廓未知红且配置了专属价 -> 使用 CONF_SNIPE_LARGE_PRICE
+        self.assertEqual(auction_bid_price.calculate_price(task, boxes, 999999.0), 2200000)
+
+        # 未检出大轮廓时沿用普通 CONF_SNIPE_PRICE
+        task._snipe_large_red_present = False
+        self.assertEqual(auction_bid_price.calculate_price(task, boxes, 999999.0), 1500000)
+
+        # 超过封顶价 max_price=2500000 -> 回退系统估价(900000) + 永恒之心加价(100000)
+        task._snipe_left_highest = 2600000
+        self.assertEqual(auction_bid_price.calculate_price(task, boxes, 999999.0), 1000000)
+        self.assertTrue(any("封顶价" in msg for msg in warnings))
+
+    def test_validate_estimate_validates_all_five_new_options(self):
+        # 老配置缺少全部 5 个新键时应保持兼容通过
+        legacy_task = SimpleNamespace(
+            config={
+                auction_options.CONF_TIERED_RATIO: False,
+                auction_options.CONF_FIXED_PRICE: 500000,
+                auction_options.CONF_SNIPE_UNKNOWN_RED: True,
+                auction_options.CONF_SNIPE_PRICE: 1500000,
+                auction_options.CONF_SNIPE_INCREMENT: 10000,
+            },
+            log_warning=lambda msg: None,
+        )
+        auction_bid_price._validate_estimate(legacy_task)
+
+        # CONF_R3_ABANDON_ESTIMATE 即使关闭未知红秒仓也校验
+        task = SimpleNamespace(
+            config={
+                auction_options.CONF_TIERED_RATIO: False,
+                auction_options.CONF_FIXED_PRICE: 500000,
+                auction_options.CONF_SNIPE_UNKNOWN_RED: False,
+                auction_options.CONF_R3_ABANDON_ESTIMATE: -1,
+            },
+            log_warning=lambda msg: None,
+        )
+        with self.assertRaises(ValueError):
+            auction_bid_price._validate_estimate(task)
+        task.config[auction_options.CONF_R3_ABANDON_ESTIMATE] = 800000
+        auction_bid_price._validate_estimate(task)
+
+        # 开启秒仓后校验封顶价、大轮廓权重、大轮廓专属价
+        task.config[auction_options.CONF_SNIPE_UNKNOWN_RED] = True
+        task.config[auction_options.CONF_SNIPE_PRICE] = 1500000
+        task.config[auction_options.CONF_SNIPE_INCREMENT] = 10000
+        task.config[auction_options.CONF_SNIPE_MAX_PRICE] = -10
+        with self.assertRaises(ValueError):
+            auction_bid_price._validate_estimate(task)
+
+        task.config[auction_options.CONF_SNIPE_MAX_PRICE] = 2500000
+        task.config[auction_options.CONF_SNIPE_LARGE_RED_WEIGHT] = 0
+        with self.assertRaises(ValueError):
+            auction_bid_price._validate_estimate(task)
+
+        task.config[auction_options.CONF_SNIPE_LARGE_RED_WEIGHT] = 2
+        task.config[auction_options.CONF_SNIPE_LARGE_PRICE] = -5
+        with self.assertRaises(ValueError):
+            auction_bid_price._validate_estimate(task)
+
+        task.config[auction_options.CONF_SNIPE_LARGE_PRICE] = 2200000
+        task.config[auction_options.CONF_SNIPE_CLEAR_MULTIPLIER] = True
+        auction_bid_price._validate_estimate(task)
+
+    def test_check_unknown_red_snipe_triggers_on_large_weight_or_large_price(self):
+        boxes = auction_layout.build_boxes(lambda x, y, to_x=1.0, to_y=1.0: Box(0, 0, 10, 10))
+
+        def make_task(large_weight: int, large_price: int):
+            task = object.__new__(AutoBidAuctionTask)
+            task.config = {
+                auction_options.CONF_BID_MODE: auction_options.BID_MODE_ESTIMATE,
+                auction_options.CONF_SNIPE_UNKNOWN_RED: True,
+                auction_options.CONF_SNIPE_LARGE_RED_WEIGHT: large_weight,
+                auction_options.CONF_SNIPE_LARGE_PRICE: large_price,
+            }
+            task._asset_routed_mode = None
+            task.current_bid_count = 0
+            task._snipe_triggered = False
+            task._snipe_large_red_present = False
+            task._snipe_checked_bid = 0
+            task._snipe_left_highest = None
+            task._aux_error_count = 0
+            task.next_frame = lambda: None
+            task.ocr = lambda **kw: []
+            task.log_info = lambda msg: None
+            task.log_warning = lambda msg: None
+            task.log_debug = lambda msg: None
+            return task
+
+        # 1 个普通红 + 1 个大轮廓红 (权重 2) -> weighted_score=3 触发秒仓并标记大轮廓存在
+        t1 = make_task(large_weight=2, large_price=0)
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=2, large_count=1, weighted_score=3),
+        ) as mock_scan:
+            t1._check_unknown_red_snipe(boxes)
+            mock_scan.assert_called_once_with(t1, boxes, large_weight=2)
+            self.assertTrue(t1._snipe_triggered)
+            self.assertTrue(t1._snipe_large_red_present)
+
+        # 仅 1 个大轮廓红 (weighted_score=2 < 3) 且配置了大轮廓专属价 > 0 -> 直接触发秒仓
+        t2 = make_task(large_weight=2, large_price=2200000)
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=1, large_count=1, weighted_score=2),
+        ):
+            t2._check_unknown_red_snipe(boxes)
+            self.assertTrue(t2._snipe_triggered)
+            self.assertTrue(t2._snipe_large_red_present)
+
+        # 仅 1 个大轮廓红且专属价为 0 且 weighted_score < 3 -> 不触发
+        t3 = make_task(large_weight=2, large_price=0)
+        with patch.object(
+            sell_red,
+            "scan_showcase_unknown_reds_detail",
+            return_value=sell_red.UnknownRedScanResult(total_count=1, large_count=1, weighted_score=2),
+        ):
+            t3._check_unknown_red_snipe(boxes)
+            self.assertFalse(t3._snipe_triggered)
+            self.assertFalse(t3._snipe_large_red_present)
+
+    def test_should_abandon_r3_low_estimate_and_attempt_bid_wiring(self):
+        boxes = auction_layout.build_boxes(lambda x, y, to_x=1.0, to_y=1.0: Box(0, 0, 10, 10))
+
+        def make_task(
+            *,
+            bid_count: int = 2,
+            threshold: int = 1000000,
+            estimate: int | None = 700000,
+            snipe: bool = False,
+            heart: bool = False,
+            mode: str = auction_options.BID_MODE_ESTIMATE,
+        ):
+            task = object.__new__(AutoBidAuctionTask)
+            task.config = {
+                auction_options.CONF_BID_MODE: mode,
+                auction_options.CONF_R3_ABANDON_ESTIMATE: threshold,
+            }
+            task._asset_routed_mode = None
+            task.current_bid_count = bid_count
+            task._snipe_triggered = snipe
+            task._heart_present = heart
+            task._aux_error_count = 0
+            task._reading_ops = lambda: SimpleNamespace(stable_once=lambda *a, **kw: estimate)
+            task.log_info = lambda msg: None
+            task.log_warning = lambda msg: None
+            task.log_debug = lambda msg: None
+            return task
+
+        # R3 (current_bid_count=2) 低估价且无秒仓/无心 -> 弃拍
+        self.assertTrue(make_task()._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        # R1 / R2 不弃拍
+        self.assertFalse(make_task(bid_count=0)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        self.assertFalse(make_task(bid_count=1)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        # 有秒仓或永恒之心时不弃拍
+        self.assertFalse(make_task(snipe=True)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        self.assertFalse(make_task(heart=True)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        # 估价达标 / 阈值为 0 / 读不出 / 非估价模式均不弃拍
+        self.assertFalse(make_task(estimate=1000000)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        self.assertFalse(make_task(threshold=0)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        self.assertFalse(make_task(estimate=None)._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        self.assertFalse(
+            make_task(mode=auction_options.BID_MODE_CUSTOM)._should_abandon_r3_low_estimate(
+                boxes, deadline=999999.0
+            )
+        )
+
+        # 读数异常时 quiet 降级返回 False, TaskDisabledException 原样上抛
+        err_task = make_task()
+        err_task._reading_ops = lambda: SimpleNamespace(
+            stable_once=MagicMock(side_effect=RuntimeError("ocr boom"))
+        )
+        self.assertFalse(err_task._should_abandon_r3_low_estimate(boxes, deadline=999999.0))
+        disabled_task = make_task()
+        disabled_task._reading_ops = lambda: SimpleNamespace(
+            stable_once=MagicMock(side_effect=TaskDisabledException())
+        )
+        with self.assertRaises(TaskDisabledException):
+            disabled_task._should_abandon_r3_low_estimate(boxes, deadline=999999.0)
+
+        # attempt_bid 在 _should_abandon_r3_low_estimate 为 True 时直接弃拍并返回 False, 不打开键盘
+        events: list[str] = []
+        bid_task = SimpleNamespace(
+            _reading_ops=lambda: SimpleNamespace(asset_once=lambda *_: 5000000),
+            _remaining_timeout=lambda deadline, limit, message="": limit,
+            _check_heart_once=lambda b: events.append("heart"),
+            _should_abandon_without_heart=lambda: False,
+            _use_instrument_once=lambda b, d: events.append("instrument"),
+            _check_unknown_red_snipe=lambda b: events.append("snipe"),
+            _should_abandon_r3_low_estimate=lambda b, d: (events.append("r3_check"), True)[1],
+            _abandon_current_auction=lambda b, d: (events.append("abandon"), True)[1],
+            _bid_panel_open=lambda b: (events.append("keypad"), False)[1],
+            log_info=lambda msg: None,
+            log_warning=lambda msg: None,
+            log_debug=lambda msg: None,
+        )
+        self.assertFalse(auction_bid.attempt_bid(bid_task, boxes, deadline=999999.0))
+        self.assertEqual(events, ["heart", "instrument", "snipe", "r3_check", "abandon"])
+
+        # 弃拍动作失败时抛 WaitFailedException
+        bid_task._abandon_current_auction = lambda b, d: False
+        with self.assertRaises(WaitFailedException):
+            auction_bid.attempt_bid(bid_task, boxes, deadline=999999.0)
 
 
 if __name__ == "__main__":

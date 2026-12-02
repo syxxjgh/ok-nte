@@ -55,11 +55,16 @@ from src.tasks.auction.options import (
     CONF_HEART_ABANDON,
     CONF_INSTRUMENT_GROUP,
     CONF_INSTRUMENT_SEQUENCE,
+    CONF_R3_ABANDON_ESTIMATE,
     CONF_RAISE_MODE,
     CONF_RESULT_SCREENSHOT_MIN,
     CONF_SELL_MODE,
     CONF_SELL_QUALITIES,
+    CONF_SNIPE_LARGE_PRICE,
+    CONF_SNIPE_LARGE_RED_WEIGHT,
     CONF_SNIPE_UNKNOWN_RED,
+    DEFAULT_SNIPE_LARGE_PRICE,
+    DEFAULT_SNIPE_LARGE_RED_WEIGHT,
     INST,
     INSTRUMENT_GROUP_SUPREME,
     INSTRUMENT_GROUPS,
@@ -363,6 +368,7 @@ class AutoBidAuctionTask(NTEOneTimeTask, BaseNTETask):
         self._heart_checked = False
         self._heart_present = False
         self._snipe_triggered = False
+        self._snipe_large_red_present = False
         self._snipe_checked_bid = 0
         self._snipe_left_highest = None
         self._instrument_served_bid = 0
@@ -794,7 +800,7 @@ class AutoBidAuctionTask(NTEOneTimeTask, BaseNTETask):
         return highest
 
     def _check_unknown_red_snipe(self, boxes: AuctionBoxes) -> None:
-        """前 3 回合用完道具后扫描右侧展柜: 未知红 >= 3 个时触发固定秒仓价。
+        """前 3 回合用完道具后扫描右侧展柜: 加权未知红达标或大轮廓专属价触发秒仓。
 
         同一回合重试(键盘打开失败等)按出价序号去重, 不重复滚动展柜; 同场一旦触发秒仓
         后若当回合未拿下, 第 2~3 回合延续秒仓状态直接读取左侧最高出价并加价继续出价;
@@ -811,6 +817,7 @@ class AutoBidAuctionTask(NTEOneTimeTask, BaseNTETask):
         ):
             self._snipe_triggered = False
             self._snipe_left_highest = None
+            self._snipe_large_red_present = False
             return
         if self._snipe_triggered:
             self.log_info(
@@ -818,24 +825,76 @@ class AutoBidAuctionTask(NTEOneTimeTask, BaseNTETask):
             )
             self._snipe_left_highest = self._read_left_highest_bid(boxes)
             return
+        large_weight = max(
+            1,
+            auction_config_read.read_int(
+                self.config, CONF_SNIPE_LARGE_RED_WEIGHT, DEFAULT_SNIPE_LARGE_RED_WEIGHT
+            ),
+        )
+        large_price = auction_config_read.read_int(
+            self.config, CONF_SNIPE_LARGE_PRICE, DEFAULT_SNIPE_LARGE_PRICE
+        )
         try:
-            count = auction_sell_red.scan_showcase_unknown_reds(self, boxes)
+            result = auction_sell_red.scan_showcase_unknown_reds_detail(
+                self, boxes, large_weight=large_weight
+            )
         except TaskDisabledException:
             raise
         except Exception as e:
             self._log_aux_error("未知红秒仓扫描失败, 本回合按未触发处理", e, quiet=True)
             return
-        if count >= SNIPE_UNKNOWN_RED_MIN:
+        triggered = result.weighted_score >= SNIPE_UNKNOWN_RED_MIN or (
+            result.large_count >= 1 and large_price > 0
+        )
+        if triggered:
             self._snipe_triggered = True
+            self._snipe_large_red_present = result.large_count >= 1
             self.log_info(
-                f"第 {ordinal} 回合检测到 {count} 个未知红藏品(>={SNIPE_UNKNOWN_RED_MIN}), 触发秒仓固定出价"
+                f"第 {ordinal} 回合检测到 {result.total_count} 个未知红藏品"
+                f"(大轮廓 {result.large_count} 个, 加权分 {result.weighted_score}), 触发秒仓固定出价"
             )
             self._snipe_left_highest = self._read_left_highest_bid(boxes)
         else:
+            self._snipe_large_red_present = False
             self._snipe_left_highest = None
             self.log_info(
-                f"第 {ordinal} 回合检测到 {count} 个未知红藏品(<{SNIPE_UNKNOWN_RED_MIN}), 按系统估价出价"
+                f"第 {ordinal} 回合检测到 {result.total_count} 个未知红藏品"
+                f"(大轮廓 {result.large_count} 个, 加权分 {result.weighted_score}<{SNIPE_UNKNOWN_RED_MIN}), "
+                "按系统估价出价"
             )
+
+    def _should_abandon_r3_low_estimate(self, boxes: AuctionBoxes, deadline: float) -> bool:
+        """第 3 回合低估价弃拍判定: 无未知红秒仓与永恒之心信号且估价低于阈值时放弃本场。"""
+        if (
+            self._bid_mode() != BID_MODE_ESTIMATE
+            or self.current_bid_count + 1 != 3
+            or self._snipe_triggered
+            or self._heart_present
+        ):
+            return False
+        threshold = auction_config_read.read_int(self.config, CONF_R3_ABANDON_ESTIMATE, 0)
+        if threshold <= 0:
+            return False
+        try:
+            ops = self._reading_ops()
+            estimate = ops.stable_once(
+                ops,
+                boxes.estimate,
+                self._remaining_timeout(deadline, auction_reading.ESTIMATE_STABLE_TIMEOUT),
+                "当前估价",
+                skip_zero=True,
+            )
+        except TaskDisabledException:
+            raise
+        except Exception as e:
+            self._log_aux_error("第 3 回合低估价弃拍判定读取估价失败, 继续常规出价", e, quiet=True)
+            return False
+        if estimate is not None and estimate < threshold:
+            self.log_info(
+                f"第 3 回合估价 {estimate} 低于弃拍线 {threshold}, 且无未知红秒仓与永恒之心信号, 放弃本场拍卖"
+            )
+            return True
+        return False
 
     def _ensure_instrument_group(self, boxes: AuctionBoxes) -> None:
         """每轮开始校验并装备「仪器组」选定的组, 就绪结论供 _use_instrument_once 门控。
