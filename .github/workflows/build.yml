@@ -166,7 +166,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $isRelease = $env:RELEASE_TAG -match '^v?\d+\.\d+\.\d+$'
+          # fork 支持 4 段版本号 (如 v1.5.14.1) 用于独立发版, 3 段版本号 (vX.Y.Z) 继续跟随上游.
+          $isRelease = $env:RELEASE_TAG -match '^v?\d+\.\d+\.\d+(\.\d+)?$'
           "is_release=$($isRelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "version=$($env:RELEASE_TAG -replace '^v', '')" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $isRelease"

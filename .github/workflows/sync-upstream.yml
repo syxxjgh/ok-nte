@@ -10,7 +10,8 @@ run-name: Sync upstream · ${{ github.event_name }}
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # 每日一次非整点同步 (UTC 02:23 = 北京时间 10:23), 降低 fork 定时频率避免触发 GitHub 自动禁用 Actions.
+    - cron: '23 2 * * *'
   workflow_dispatch:
     inputs:
       skip_tag:
@@ -104,6 +105,7 @@ jobs:
         run: |
           # 上游稳定 tag (vX.Y.Z) 中 fork 还没有的, 取版本号最新的一个,
           # 强制建同名 tag 指向当前 main(已含上游内容+拍卖), 推送触发 build.yml.
+          # 注意: 下方正则刻意只统计 3 段 vX.Y.Z, 使 fork 独立发布的 4 段 tag (vX.Y.Z.N) 不影响后续上游跟进.
           $parseTags = {
             param($lines)
             $set = @{}
