@@ -249,6 +249,8 @@ config = {
         ["src.tasks.AutoBidAuctionTask", "AutoBidAuctionTask"],
         ["src.tasks.VolleyballTask", "VolleyballTask"],
         ["src.tasks.DartTask", "DartTask"],
+        ["src.tasks.AutoRewindCoinTask", "AutoRewindCoinTask"],
+        ["src.tasks.AutoShopExchangeTask", "AutoShopExchangeTask"],
         # 测试相关
         ["src.tasks.CombatDetectionTestTask", "CombatDetectionTestTask"],
         ["src.tasks.DebugCharTask", "DebugCharTask"],
